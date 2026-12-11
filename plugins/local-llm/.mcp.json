@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "local-llm": {
+      "command": "python",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/server/router.py"],
+      "alwaysLoad": true
+    }
+  }
+}

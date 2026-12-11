@@ -1,0 +1,22 @@
+{
+  "name": "local-llm",
+  "version": "1.0.0",
+  "description": "Offload Claude Code's bulk reading, triage, extraction, drafts and image questions to local Ollama models on your own GPUs (multi-GPU aware).",
+  "author": {
+    "name": "local-llm-router contributors"
+  },
+  "license": "MIT",
+  "keywords": [
+    "ollama",
+    "local",
+    "gpu",
+    "nvidia",
+    "offload",
+    "mcp"
+  ],
+  "network": {
+    "hosts": [
+      "127.0.0.1"
+    ]
+  }
+}

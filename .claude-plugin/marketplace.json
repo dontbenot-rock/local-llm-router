@@ -1,0 +1,14 @@
+{
+  "name": "local-llm-router",
+  "owner": { "name": "local-llm-router contributors" },
+  "metadata": { "description": "Offload Claude Code's bulk reading, triage and drafting to your own GPUs via Ollama." },
+  "plugins": [
+    {
+      "name": "local-llm",
+      "source": "./plugins/local-llm",
+      "description": "Routes summarizing, extraction, triage, drafts and image questions to local Ollama models, spread across all your NVIDIA GPUs.",
+      "category": "productivity",
+      "keywords": ["ollama", "local", "gpu", "offload", "mcp"]
+    }
+  ]
+}
