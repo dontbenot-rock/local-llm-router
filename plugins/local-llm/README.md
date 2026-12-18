@@ -12,18 +12,23 @@ local work costs nothing.
   - `local_generate`: one prompt, optionally with `files` and `images`.
   - `local_batch`: one instruction over many items, files or images, run in parallel.
   - `local_status`: what is loaded and where.
-- **Automatic tiers.** Setup picks three of your installed models:
-  - **fast**, about 4B, for classify, extract, tag and image triage
-  - **standard**, about 9B, for summarize, explain, draft, docs and OCR
-  - **heavy**, the largest model your GPUs can hold, for review, analyze and plan
-- **Multi-GPU aware.** With two or more NVIDIA cards, the fast and standard models each get their own card,
-  through extra `ollama serve` instances pinned to one GPU each. Batches fan out over every card. The heavy
-  model is split across all cards, and the router evicts the small models first so they never fight over
-  VRAM. With one GPU or none, everything runs on your normal Ollama.
+- **Quality-first model choice.** Each call goes to the best installed model for that kind of work
+  (extraction, comprehension, code, reasoning or vision), using measured scores. Models swap in and out as
+  needed, but a loaded model that is nearly as good is kept rather than paying for a swap. See below.
+- **Multi-GPU aware.** The big model is split across all your NVIDIA cards. Small models that fit on one
+  card get their own `ollama serve` instance pinned to it, and the router evicts one group before loading
+  the other so they never fight over VRAM. With one GPU or none, everything runs on your normal Ollama.
+- **Steps aside for ComfyUI.** With two or more GPUs, while ComfyUI is running the router frees its GPU
+  and calls use the best model on another card. When ComfyUI closes, the big model comes back.
 - **Big inputs just work.** Files larger than a model's context are chunked and map-reduced automatically.
   Pass paths, not contents.
-- **Warm when you need it.** The everyday models load when a Claude session starts. They unload after 60
+- **Warm when you need it.** The best model loads when a Claude session starts. They unload after 60
   minutes idle. On Windows a small progress window shows cold loads, so nothing looks frozen.
+- **Local-first reads.** A hook catches Claude reading a big text file whole (over 800 lines or 60 KB).
+  The first time, Claude gets a line-numbered outline plus a short summary from the local model, if one
+  is already loaded, and reads only the ranges it needs. Reading the same file again goes through.
+  Looking at a 4th image within 5 minutes gets one nudge to triage the rest with `local_batch`. Set
+  `LOCAL_FIRST_OFF=1` to turn the hook off.
 - **A skill** that tells Claude when to offload, for example before reading more than 3 files, reviewing a
   whole project, reading long logs, or looking at a pile of screenshots. It also tells Claude what to keep
   for itself.
@@ -36,12 +41,13 @@ local work costs nothing.
 
 - Claude Code with plugin support.
 - [Ollama](https://ollama.com/download) installed, with at least one chat model pulled. Recommended:
-  ```
-  ollama pull qwen3.5:4b
-  ollama pull qwen3.5:9b
-  ```
-  Add a bigger model for the heavy tier if your VRAM allows, such as `qwen3.6` on 24 GB or more across
-  your cards. The qwen3.5 models also read images.
+  | Total VRAM | Pull |
+  |---|---|
+  | 24 GB or more (across all cards) | `qwen3.8:27b`, plus `qwen3.5:9b` for when ComfyUI is running |
+  | 12–24 GB | `qwen3.5:9b` |
+  | less, or CPU only | `qwen3.5:4b` |
+
+  All of these read images too.
 - Python 3.10+ on your PATH as `python`. Only the standard library is used.
 - Platform support:
   - **Tested on Windows 11 with NVIDIA GPUs.**
@@ -59,8 +65,12 @@ In Claude Code:
 /local-llm:setup
 ```
 
-Setup prints the tier table and any suggestions, such as a missing size class or no vision model. It never
+Setup prints the models it will use, with their scores, and any suggestions, such as a better model
+that would fit your VRAM. It never
 downloads models for you. If you skip setup, the first tool call runs it automatically.
+
+`/local-llm:setup --speed` switches to the older speed-first layout: a small model per GPU for quick
+jobs, with the big model only for review, analysis and planning.
 
 On Windows, `/local-llm:setup --shortcut` also adds an **Unload local models** shortcut to your Desktop.
 
@@ -72,27 +82,52 @@ Setup writes `config.json` to a per-user folder that survives plugin updates:
 - macOS: `~/Library/Application Support/claude-local-llm/`
 - Linux: `~/.local/share/claude-local-llm/`
 
-Set `LOCAL_LLM_HOME` to use a different folder. Edit the file to change the models, the task-to-tier map,
-`keep_alive`, `prewarm_tiers`, or `cold_load_ui` (`"popup"` or `"off"`). Re-running setup backs up the old
+Set `LOCAL_LLM_HOME` to use a different folder. Edit the file to change the models (set `"disabled": true` on one to skip it), `swap_margin`,
+the `comfyui` URL and GPU, `keep_alive`, `prewarm_tiers`, or `cold_load_ui` (`"popup"` or `"off"`). Re-running setup backs up the old
 file to `config.json.bak`.
 
-Logs: `router.log`, plus one `lane-gpuN.log` per GPU lane, are in the same folder.
+Logs: `router.log`, `hook.log`, and one `lane-gpuN.log` per GPU lane, are in the same folder.
+
+## How models are chosen
+
+Setup builds a list of every installed chat model that fits your VRAM, each with five scores from
+`server/model_scores.json`. Those come from a 46-question known-answer test (December 2026, Q4_K_M):
+
+| Model | Score | Notes |
+|---|---|---|
+| `qwen3.8:27b` | 46/46 | the default when it fits (about 24 GB with 64K context) |
+| `qwen3.6` | 45/46 | mixture-of-experts, faster than qwen3.8 |
+| `gemma4:26b` | 44/46 | fastest of the big three; 32K context only |
+| `qwen3.5:9b` | 43/46 | best small model |
+| `qwen3.5:4b` | 39/46 | weaker on multi-step reasoning |
+| `gemma4` (e4b) | 37/46 | poor at images (1/5) |
+
+A model that was not measured gets an estimate from its size, and setup says so. Each call then:
+
+1. maps its `task` to a kind of work (or to vision, if it has images),
+2. drops models that can't take the input's size or images, or that sit on ComfyUI's GPU while it runs,
+3. picks the highest score, but keeps an already-loaded model on the same lane if it is within
+   `swap_margin` (0.12) of the best.
+
+If a small model spends its whole token budget thinking and returns nothing, the call is retried once
+without thinking.
 
 ## How the GPUs are used
 
 | Lane | Port | Sees | Used for |
 |---|---|---|---|
-| `main` | 11434 | your own Ollama, every GPU | heavy tier (and everything on 1-GPU / CPU machines) |
-| `gpu0`, `gpu1`, ... | 11435+ | one GPU each (`CUDA_VISIBLE_DEVICES`) | fast / standard tiers, parallel batches |
+| `main` | 11434 | your own Ollama, every GPU | models too big for one card (and everything on 1-GPU / CPU machines) |
+| `gpu0`, `gpu1`, ... | 11435+ | one GPU each (`CUDA_VISIBLE_DEVICES`) | models that fit one card away from ComfyUI's GPU; in speed mode, the fast / standard tiers and parallel batches |
 
 The lane servers share your Ollama model library, so nothing is downloaded twice. They run hidden and keep
 running after Claude exits. Each model unloads after `keep_alive` with no use. On the main Ollama, the
-router only ever unloads the heavy model it loaded itself, never your other models.
+router only ever unloads models from its own list, never your other models.
 
 ## Safety
 
 - Everything talks only to `127.0.0.1`.
 - `/local-llm:unload` only asks Ollama to unload models. It never kills processes.
+- The hook never blocks anything for good: any error, timeout or cold model lets the read through.
 - Treat local output as a draft. The skill tells Claude to verify facts and never paste local code
   unreviewed.
 

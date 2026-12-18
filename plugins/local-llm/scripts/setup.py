@@ -5,6 +5,9 @@ Usage:
   python setup.py --show       print the current config summary without changing anything
   python setup.py --dry-run    detect and print what would be written
   python setup.py --shortcut   (Windows) also put an "Unload local models" shortcut on the Desktop
+  python setup.py --speed      speed-first layout (small models per GPU) instead of the default quality-first
+Quality-first (default): every call goes to the best-scoring installed model for that kind of work, using the
+measured scores in server/model_scores.json (models not measured get an estimate from their size).
 Never downloads models or changes system settings; it only prints recommendations.
 """
 import glob
@@ -29,6 +32,10 @@ OVERHEAD = 1.35       # model file size -> VRAM with KV cache at the router's co
 TIER_TARGET_B = {"fast": 4.0, "standard": 9.0}
 TIER_BAND_B = {"fast": (1.5, 6.5), "standard": (6.5, 16.0)}
 SUGGESTED_PULLS = {"fast": "qwen3.5:4b", "standard": "qwen3.5:9b"}
+SCORES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server", "model_scores.json")
+COMFY_URL = "http://127.0.0.1:8188"
+COMFY_GPU = 0          # ComfyUI uses the first CUDA device unless told otherwise
+QUALITY_PULLS = [(24, "qwen3.8:27b"), (12, "qwen3.5:9b"), (0, "qwen3.5:4b")]  # (min total VRAM GB, model)
 
 TASK_TIERS = {
     "classify": "fast", "extract": "fast", "format": "fast", "tag": "fast", "image_triage": "fast",
@@ -157,6 +164,55 @@ def detect_models():
     return out
 
 
+# ---------------------------------------------------------------- quality registry
+def known_scores():
+    try:
+        with open(SCORES_PATH, encoding="utf-8") as f:
+            d = json.load(f)["models"]
+    except Exception:
+        return {}
+    out = {}
+    for n, v in d.items():
+        out[n] = v
+        out[n[:-7] if n.endswith(":latest") else n + ":latest"] = v
+    return out
+
+
+def estimated_scores(m):
+    """Unmeasured model: assume quality grows with size (a rough prior; measured models always win ties)."""
+    q = round(min(0.95, 0.70 + 0.01 * m["params_b"]), 3)
+    sc = {k: q for k in ("extract", "comprehension", "code", "reasoning", "overall")}
+    sc["vision"] = q if m["vision"] else 0.0
+    return sc
+
+
+def registry(gpus, models):
+    """Every installed chat model that fits, with its scores, lane and context size, best first."""
+    known = known_scores()
+    total = sum(g["vram_gb"] for g in gpus)
+    budget_all = (total - RESERVE_GB * len(gpus)) if gpus else 12.0
+    # With 2+ GPUs, models that fit on one card away from ComfyUI's live there, so they keep working
+    # (as the fallback) while ComfyUI has its GPU.
+    side = sorted([g for g in gpus if g["index"] != COMFY_GPU], key=lambda g: -g["vram_gb"]) if len(gpus) >= 2 else []
+    reg = {}
+    for m in models:
+        if m["size_gb"] * 1.05 > budget_all:
+            continue
+        k = known.get(m["name"])
+        g = next((g for g in side if fits(m, g)), None)
+        if g:
+            lane, ctx = f"gpu{g['index']}", 32768
+        else:
+            lane = "main"
+            if k and total >= 24:
+                ctx = k.get("max_ctx", 32768)
+            else:
+                ctx = 65536 if total >= 24 and m["size_gb"] * 1.05 + 6 <= budget_all else 32768
+        reg[m["name"]] = {"lane": lane, "ctx": ctx, "vision": m["vision"],
+                          "scores": dict(k["scores"]) if k else estimated_scores(m), "measured": bool(k)}
+    return dict(sorted(reg.items(), key=lambda kv: (-kv[1]["scores"]["overall"], not kv[1]["measured"])))
+
+
 # ---------------------------------------------------------------- planning
 def vram_need(model):
     return model["size_gb"] * OVERHEAD
@@ -177,7 +233,7 @@ def pick(models, tier, exclude=()):
     return best
 
 
-def plan(gpus, models, mdir, exe, ollama_version):
+def plan(gpus, models, mdir, exe, ollama_version, prefer="quality"):
     notes = []
     total_vram = sum(g["vram_gb"] for g in gpus)
     by_name = {m["name"]: m for m in models}
@@ -261,6 +317,27 @@ def plan(gpus, models, mdir, exe, ollama_version):
     if not gpus:
         notes.append("No NVIDIA GPU detected (nvidia-smi not found): everything runs on your one Ollama.")
 
+    extra = {"prefer": "speed"}
+    if prefer == "quality":
+        reg = registry(gpus, models)
+        if reg:
+            best = next(iter(reg))
+            b = reg[best]
+            tiers["heavy"] = {"model": best, "lane": b["lane"], "max_ctx": b["ctx"]}
+            spread, prewarm = [], ["heavy"]
+            extra = {"prefer": "quality", "models": reg, "swap_margin": 0.12}
+            if len(gpus) >= 2:
+                extra["comfyui"] = {"url": COMFY_URL, "gpu": COMFY_GPU}
+            total = sum(g["vram_gb"] for g in gpus)
+            want = next(name for vram, name in QUALITY_PULLS if total >= vram)
+            if want not in reg and want + ":latest" not in reg and reg[best]["scores"]["overall"] < 1.0:
+                notes.append(f"For the best quality on {total:.0f} GB of VRAM: ollama pull {want}, "
+                             "then run setup again.")
+            if not b["measured"]:
+                notes.append(f"{best} has no measured score; its quality is estimated from its size.")
+        else:
+            notes.append("No installed model fits in VRAM for quality-first mode; using the speed layout.")
+
     cfg = {
         "version": 1,
         "generated": time.strftime("%Y-%m-%d %H:%M"),
@@ -281,6 +358,7 @@ def plan(gpus, models, mdir, exe, ollama_version):
         "workers_per_lane": 4,
         "request_timeout_s": 900,
     }
+    cfg.update(extra)
     return cfg, notes
 
 
@@ -291,6 +369,15 @@ def summary(cfg):
     for t in ("fast", "standard", "heavy"):
         s = cfg["tiers"][t]
         lines.append(f"  {t:<9} {s['model']:<22} on {cfg['lanes'][s['lane']]['label']} (port {cfg['lanes'][s['lane']]['port']})")
+    if cfg.get("models"):
+        lines.append("Quality-first: each call uses the best-scoring model below that fits (score = share of a "
+                     "46-question eval; 'est.' = estimated from size):")
+        for n, m in cfg["models"].items():
+            lines.append(f"  {n:<22} {m['scores']['overall']:.2f}{'' if m['measured'] else ' est.'}  "
+                         f"on {cfg['lanes'][m['lane']]['label']}, {m['ctx'] // 1024}K context")
+        if cfg.get("comfyui"):
+            lines.append(f"While ComfyUI runs ({cfg['comfyui']['url']}), models using GPU {cfg['comfyui']['gpu']} "
+                         "step aside and calls use the best model on another GPU.")
     lines.append("Batch work spread over every GPU for: " + (", ".join(cfg["spread_tiers"]) or "none"))
     lines.append("Pre-loaded when a Claude session starts: " + (", ".join(cfg["prewarm_tiers"]) or "nothing")
                  + f" (unloaded after {cfg['keep_alive']} idle)")
@@ -336,7 +423,7 @@ def main():
               "  ollama pull qwen3.5:4b\n  ollama pull qwen3.5:9b\nthen run setup again.")
         return 1
     gpus = detect_gpus()
-    cfg, notes = plan(gpus, models, models_dir(), exe, version)
+    cfg, notes = plan(gpus, models, models_dir(), exe, version, "speed" if "--speed" in args else "quality")
     if not cfg:
         print("\n".join(notes))
         return 1

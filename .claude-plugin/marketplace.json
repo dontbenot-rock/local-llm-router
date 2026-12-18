@@ -6,7 +6,7 @@
     {
       "name": "local-llm",
       "source": "./plugins/local-llm",
-      "description": "Routes summarizing, extraction, triage, drafts and image questions to local Ollama models, spread across all your NVIDIA GPUs.",
+      "description": "Routes summarizing, extraction, triage, drafts and image questions to local Ollama models, on your own GPUs, picking the best-scoring model for each kind of work.",
       "category": "productivity",
       "keywords": ["ollama", "local", "gpu", "offload", "mcp"]
     }

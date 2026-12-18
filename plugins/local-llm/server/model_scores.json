@@ -1,0 +1,77 @@
+{
+  "_about": "Known-answer eval, 2026-12-17: 46 questions (8 code facts, 5 planted bugs, 6 reasoning traps, 3 facts hidden in ~25K tokens, 19 commit classifications, 5 generated images), run through Ollama 0.40 at Q4_K_M. Categories: extract=(code facts+classify)/2, comprehension=(code facts+long recall)/2, code=(bugs+code facts)/2, reasoning, vision. max_ctx is the largest context that ran well on 28 GB of VRAM.",
+  "models": {
+    "qwen3.8:27b": {
+      "scores": {
+        "extract": 1.0,
+        "comprehension": 1.0,
+        "code": 1.0,
+        "reasoning": 1.0,
+        "vision": 1.0,
+        "overall": 1.0
+      },
+      "total": "46/46",
+      "max_ctx": 65536
+    },
+    "qwen3.6:latest": {
+      "scores": {
+        "extract": 0.974,
+        "comprehension": 1.0,
+        "code": 1.0,
+        "reasoning": 1.0,
+        "vision": 1.0,
+        "overall": 0.978
+      },
+      "total": "45/46",
+      "max_ctx": 65536
+    },
+    "gemma4:26b": {
+      "scores": {
+        "extract": 0.947,
+        "comprehension": 1.0,
+        "code": 1.0,
+        "reasoning": 1.0,
+        "vision": 1.0,
+        "overall": 0.957
+      },
+      "total": "44/46",
+      "max_ctx": 32768
+    },
+    "qwen3.5:9b": {
+      "scores": {
+        "extract": 0.911,
+        "comprehension": 0.938,
+        "code": 0.838,
+        "reasoning": 1.0,
+        "vision": 1.0,
+        "overall": 0.935
+      },
+      "total": "43/46",
+      "max_ctx": 65536
+    },
+    "qwen3.5:4b": {
+      "scores": {
+        "extract": 0.832,
+        "comprehension": 0.938,
+        "code": 0.938,
+        "reasoning": 0.667,
+        "vision": 1.0,
+        "overall": 0.848
+      },
+      "total": "39/46",
+      "max_ctx": 65536
+    },
+    "gemma4:latest": {
+      "scores": {
+        "extract": 0.859,
+        "comprehension": 0.938,
+        "code": 0.938,
+        "reasoning": 0.833,
+        "vision": 0.2,
+        "overall": 0.804
+      },
+      "total": "37/46",
+      "max_ctx": 32768
+    }
+  }
+}

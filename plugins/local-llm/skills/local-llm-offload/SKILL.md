@@ -48,12 +48,18 @@ spreads the work over every GPU. For long outputs that only need to land on disk
 
 - Pass `files` and `images` as **absolute paths**, and don't paste file contents. The server reads the
   files itself, and inputs too big for one context are chunked and map-reduced automatically.
-- Set `task` and let it pick the tier:
-  - `classify`, `extract`, `tag`, `format`, `image_triage` → fast
-  - `summarize`, `explain`, `draft`, `code`, `docs`, `commit_message`, `describe`, `ocr` → standard
-  - `review`, `analyze`, `reason`, `plan` → heavy, the biggest model, with thinking on
-- On multi-GPU machines, heavy evicts the small models and vice versa. Group heavy calls together rather
-  than interleaving them with fast or standard ones.
+- Always set `task`. In quality-first mode (the default) it decides the kind of work, and the router sends
+  the call to the best-scoring installed model for that kind:
+  - `classify`, `extract`, `tag`, `format` → extract
+  - `summarize`, `explain`, `draft`, `docs`, `commit_message`, `translate` → comprehension
+  - `code`, `review` → code
+  - `reason`, `analyze`, `plan` → reasoning (thinking on for `review`, `analyze`, `reason`, `plan`)
+  - anything with images → vision
+  In speed-first mode (`/local-llm:setup --speed`) the task picks a tier instead: fast, standard or heavy.
+- Big models take the whole GPU and swap in and out. Group calls of one kind together rather than
+  alternating, and don't force `tier` unless you need to.
+- While ComfyUI is running on a multi-GPU machine, calls move to a smaller model on another card. A
+  very large input can then fail with a "retry after ComfyUI closes" error: split it, or do it yourself.
 - The first call after idle may cold-load a model. That takes 10–150 s, and progress is reported. Later
   calls take seconds.
 - Spot-check facts. Never paste locally generated code into the project unreviewed.

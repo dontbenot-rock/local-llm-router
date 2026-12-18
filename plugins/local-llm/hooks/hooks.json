@@ -1,0 +1,17 @@
+{
+  "description": "Local-first reads: big text files come back once as an outline plus a local-model summary; a burst of images gets one nudge toward local_batch. Set LOCAL_FIRST_OFF=1 to disable.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Read",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"${CLAUDE_PLUGIN_ROOT}/hooks/local_first.py\"",
+            "timeout": 60
+          }
+        ]
+      }
+    ]
+  }
+}

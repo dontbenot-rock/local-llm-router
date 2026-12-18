@@ -33,7 +33,7 @@ PAUSE_PATH = os.path.join(HOME, "prewarm_paused_until")
 SCRIPTS_DIR = os.path.join(SERVER_DIR, "..", "scripts")
 CHARS_PER_TOKEN = 3.5
 TIER_ORDER = ["fast", "standard", "heavy"]
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 _log_lock = threading.Lock()
 CFG = None
 _cfg_lock = threading.Lock()
@@ -72,6 +72,54 @@ def get_cfg():
 
 def pinned_lanes():
     return [n for n, l in CFG["lanes"].items() if l["gpu"] is not None]
+
+
+def managed_models(lane):
+    """Models the router itself loads on a lane (tier and registry models): it never evicts the user's others."""
+    names = {s["model"] for s in CFG["tiers"].values() if s["lane"] == lane}
+    names |= {n for n, m in (CFG.get("models") or {}).items() if m["lane"] == lane}
+    return names
+
+
+_comfy = {"t": 0.0, "v": False}
+
+
+def comfy_active():
+    """True while ComfyUI answers on its port (checked at most every 5 s)."""
+    c = CFG.get("comfyui")
+    if not c:
+        return False
+    if time.time() - _comfy["t"] < 5:
+        return _comfy["v"]
+    try:
+        urllib.request.urlopen(c["url"].rstrip("/") + "/system_stats", timeout=0.7).close()
+        v = True
+    except Exception:
+        v = False
+    if v != _comfy["v"]:
+        log("ComfyUI " + ("detected: models on its GPU step aside" if v else "gone: every model available again"))
+    _comfy.update(t=time.time(), v=v)
+    return v
+
+
+def lane_blocked(lane):
+    """While ComfyUI runs, lanes that use its GPU (including the all-GPU main lane) are off limits."""
+    c = CFG.get("comfyui")
+    return bool(c) and comfy_active() and int(c.get("gpu", 0)) in lane_gpu_indices(lane)
+
+
+def comfy_watch():
+    """Free ComfyUI's GPU as soon as it starts, even when no local call is in flight."""
+    while True:
+        time.sleep(10)
+        try:
+            if CFG is None or not CFG.get("comfyui") or not comfy_active():
+                continue
+            for ln in CFG["lanes"]:
+                if lane_blocked(ln):
+                    unload(ln, only=managed_models(ln) if CFG["lanes"][ln]["gpu"] is None else None)
+        except Exception as e:
+            log(f"comfy watch error: {e}")
 
 
 # ---------------------------------------------------------------- HTTP / lanes
@@ -409,7 +457,10 @@ def prewarm():
                 log("prewarm skipped: paused until " + time.strftime("%H:%M", time.localtime(until)))
                 return
             os.remove(PAUSE_PATH)
-        if pinned_lanes():
+        if comfy_active():
+            log("prewarm skipped: ComfyUI is running")
+            return
+        if pinned_lanes() and "heavy" not in CFG.get("prewarm_tiers", []):
             heavy = CFG["tiers"]["heavy"]["model"]
             if model_loaded(CFG["lanes"]["main"]["port"], heavy):
                 log(f"prewarm skipped: heavy model {heavy} is in use")
@@ -444,7 +495,7 @@ class ModeManager:
                     for ln in pinned_lanes():
                         unload(ln)
                 else:  # only evict the heavy model we loaded, never the user's other models
-                    unload("main", only={CFG["tiers"]["heavy"]["model"]})
+                    unload("main", only=managed_models("main"))
                 log(f"mode -> {want}")
             self.mode = want
             self.active += 1
@@ -475,6 +526,10 @@ def chat(model, lane, messages, num_ctx, max_tokens, think, temperature):
     t0 = time.time()
     cold = 0.0
     try:
+        if model in (CFG.get("models") or {}):  # big models can't share the cards: evict the other ones first
+            others = managed_models(lane) - {model}
+            if others and not model_loaded(port, model):
+                unload(lane, only=others)
         cold = ensure_model_loaded(model, lane, num_ctx)
         try:
             r = http(port, "/api/chat", body, timeout=CFG["request_timeout_s"])
@@ -485,6 +540,11 @@ def chat(model, lane, messages, num_ctx, max_tokens, think, temperature):
                 r = http(port, "/api/chat", body, timeout=CFG["request_timeout_s"])
             else:
                 raise RuntimeError(f"HTTP {e.code}: {detail[:300]}")
+        if body.get("think") and not (r.get("message") or {}).get("content", "").strip():
+            # small models can spend the whole budget thinking and return nothing: answer directly instead
+            log(f"{model} returned only thinking; retrying with think off")
+            body["think"] = False
+            r = http(port, "/api/chat", body, timeout=CFG["request_timeout_s"])
     finally:
         MODES.release()
     meta = {"model": model, "lane": lane, "in": r.get("prompt_eval_count"),
@@ -495,15 +555,77 @@ def chat(model, lane, messages, num_ctx, max_tokens, think, temperature):
     return r.get("message", {}).get("content", "").strip(), meta
 
 
-def call_tier(tier, messages, est_in, max_tokens, think, temperature, lane_override=None):
-    """Call a tier; on failure fall back to the next tier up (or down from heavy)."""
-    order = TIER_ORDER[TIER_ORDER.index(tier):] + list(reversed(TIER_ORDER[:TIER_ORDER.index(tier)]))
+CATEGORY_OF = {"classify": "extract", "extract": "extract", "format": "extract", "tag": "extract",
+               "grep_like": "extract", "summarize": "comprehension", "explain": "comprehension",
+               "draft": "comprehension", "docs": "comprehension", "translate": "comprehension",
+               "transform": "comprehension", "commit_message": "comprehension", "code": "code", "review": "code",
+               "reason": "reasoning", "analyze": "reasoning", "plan": "reasoning", "describe": "vision",
+               "ocr": "vision", "image_triage": "vision"}
+
+
+def category_for(task, has_images=False):
+    return "vision" if has_images else CATEGORY_OF.get(task or "", "comprehension")
+
+
+def select_model(category, need, has_images):
+    """Quality first: the best-scoring model for this kind of work that fits the input and isn't blocked by
+    ComfyUI. Keeps an already-loaded model on the same lane if it is within swap_margin of the best, since a
+    swap between big models costs 20-60 s."""
+    models = CFG.get("models")
+    if not models:
+        return None
+    cands = []
+    for name, m in models.items():
+        if m.get("disabled") or m["lane"] not in CFG["lanes"] or lane_blocked(m["lane"]):
+            continue
+        if need > m["ctx"] or (has_images and not m.get("vision")):
+            continue
+        sc = m.get("scores", {})
+        cands.append((sc.get(category, sc.get("overall", 0.0)), name, m))
+    if not cands:
+        return None
+    best = max(cands, key=lambda c: c[0])
+    loaded = [c for c in cands if c[2]["lane"] == best[2]["lane"]
+              and model_loaded(CFG["lanes"][c[2]["lane"]]["port"], c[1])]
+    if loaded:
+        lb = max(loaded, key=lambda c: c[0])
+        if best[0] - lb[0] <= CFG.get("swap_margin", 0.12):
+            return lb
+    return best
+
+
+def call_tier(tier, messages, est_in, max_tokens, think, temperature, lane_override=None, category=None,
+              has_images=False):
+    """Quality mode: call the best model for the category. Otherwise (or if that fails) call a tier, falling
+    back to the next tier up (or down from heavy)."""
+    need = est_in + max_tokens + 1024
     last = None
+    if CFG.get("models") and not lane_override:
+        pick = select_model(category or "comprehension", need, has_images)
+        if pick:
+            q, name, m = pick
+            try:
+                out, meta = chat(name, m["lane"], messages, m["ctx"], max_tokens, think, temperature)
+                meta.update(category=category, quality=round(q, 2))
+                if comfy_active():
+                    meta["comfyui"] = "running"
+                return out, meta
+            except Exception as e:
+                last = e
+                log(f"model {name} failed: {e}")
+        elif comfy_active():
+            raise RuntimeError("ComfyUI is running and no model off its GPU can take this input "
+                               f"(~{need} tokens{', with images' if has_images else ''}). Retry after it closes.")
+    order = TIER_ORDER[TIER_ORDER.index(tier):] + list(reversed(TIER_ORDER[:TIER_ORDER.index(tier)]))
+    tried = set()
     for t in order:
         spec = CFG["tiers"][t]
-        if est_in + max_tokens + 1024 > spec["max_ctx"]:
+        if need > spec["max_ctx"]:
             continue
         lane = lane_override if (lane_override and t == tier) else spec["lane"]
+        if (spec["model"], lane) in tried or (not lane_override and lane_blocked(lane)):
+            continue
+        tried.add((spec["model"], lane))
         try:
             return chat(spec["model"], lane, messages, spec["max_ctx"], max_tokens, think, temperature)
         except Exception as e:
@@ -623,19 +745,19 @@ def spread_lanes(tier):
     return pinned_lanes() if tier in CFG.get("spread_tiers", []) else []
 
 
-def map_reduce(prompt, system, material, final_tier, max_tokens, think, temperature):
+def map_reduce(prompt, system, material, final_tier, max_tokens, think, temperature, category="comprehension"):
     """Input too big for one context: condense chunks on the fast tier (over every GPU it may use), then reduce."""
     chunks = chunk_text(material, CFG["chunk_tokens"])
     log(f"map-reduce: {len(chunks)} chunks")
     map_sys = ("You are processing one chunk of a larger input. Extract and condense everything in this "
                "chunk that is relevant to the task. Keep exact identifiers, numbers, file paths, line "
                "references, error messages and quotes. If nothing is relevant reply exactly: NONE.")
-    lanes = spread_lanes("fast")
+    lanes = [] if comfy_active() else spread_lanes("fast")
 
     def do(i):
         msgs = [{"role": "system", "content": map_sys},
                 {"role": "user", "content": f"TASK: {prompt}\n\nCHUNK {i + 1}/{len(chunks)}:\n{chunks[i]}"}]
-        out, _ = call_tier("fast", msgs, est_tokens(chunks[i]) + 200, 1500, False, 0.2,
+        out, _ = call_tier("fast", msgs, est_tokens(chunks[i]) + 200, 1500, False, 0.2, category="extract",
                            lane_override=lanes[i % len(lanes)] if lanes else None)
         return out
 
@@ -644,11 +766,12 @@ def map_reduce(prompt, system, material, final_tier, max_tokens, think, temperat
     notes = [f"[chunk {i + 1}]\n{n}" for i, n in enumerate(notes) if n.strip() and n.strip() != "NONE"]
     combined = "\n\n".join(notes) or "(no relevant content found in any chunk)"
     if est_tokens(combined) + max_tokens + 1024 > CFG["tiers"]["heavy"]["max_ctx"]:
-        return map_reduce(prompt, system, combined, final_tier, max_tokens, think, temperature)
+        return map_reduce(prompt, system, combined, final_tier, max_tokens, think, temperature, category)
     tier = pick_tier(None, final_tier, est_tokens(combined), max_tokens)
     msgs = ([{"role": "system", "content": system}] if system else []) + [
         {"role": "user", "content": f"{prompt}\n\nNotes extracted from the full input ({len(chunks)} chunks):\n\n{combined}"}]
-    out, meta = call_tier(tier, msgs, est_tokens(combined) + est_tokens(prompt), max_tokens, think, temperature)
+    out, meta = call_tier(tier, msgs, est_tokens(combined) + est_tokens(prompt), max_tokens, think, temperature,
+                          category=category)
     meta["map_chunks"] = len(chunks)
     return out, meta
 
@@ -683,7 +806,8 @@ def tool_generate(a):
         think = tier == "heavy" and task in CFG["heavy_think_tasks"]
     temp = float(a.get("temperature", 0.3))
     if not image_paths and est_in + max_tokens + 1024 > CFG["tiers"]["heavy"]["max_ctx"]:
-        out, meta = map_reduce(prompt, system, material, a.get("tier"), max_tokens, think, temp)
+        out, meta = map_reduce(prompt, system, material, a.get("tier"), max_tokens, think, temp,
+                               category_for(task))
     else:
         user = prompt + (f"\n\n{material}" if material else "")
         if image_paths:
@@ -692,7 +816,8 @@ def tool_generate(a):
         if image_paths:
             umsg["images"] = prepare_images(image_paths)
         msgs = ([{"role": "system", "content": system}] if system else []) + [umsg]
-        out, meta = call_tier(tier, msgs, est_in, max_tokens, think, temp)
+        out, meta = call_tier(tier, msgs, est_in, max_tokens, think, temp,
+                              category=category_for(task, bool(image_paths)), has_images=bool(image_paths))
         if image_paths:
             meta["images"] = len(image_paths)
     return deliver(out, meta, a.get("output_file"))
@@ -715,7 +840,7 @@ def tool_batch(a):
     max_tokens = int(a.get("max_tokens", 1024))
     system = a.get("system")
     spec = CFG["tiers"][tier]
-    lanes = spread_lanes(tier)
+    lanes = [] if comfy_active() else spread_lanes(tier)
     t0 = time.time()
 
     def do(i):
@@ -725,20 +850,25 @@ def tool_batch(a):
             umsg["images"] = [b64[img]]
         msgs = ([{"role": "system", "content": system}] if system else []) + [umsg]
         est = est_tokens(instruction + content) + (IMAGE_TOKENS if img else 0)
+        cat = category_for(a.get("task") or ("image_triage" if img else "classify"), bool(img))
+        used = {}
         try:
             if not img and est + max_tokens + 1024 > spec["max_ctx"]:
-                out, _ = map_reduce(instruction, system, content, tier, max_tokens, False, 0.2)
+                out, used = map_reduce(instruction, system, content, tier, max_tokens, False, 0.2, cat)
             else:
-                out, _ = call_tier(tier, msgs, est, max_tokens, a.get("think", False), 0.2,
-                                   lane_override=lanes[i % len(lanes)] if lanes else None)
+                out, used = call_tier(tier, msgs, est, max_tokens, a.get("think", False), 0.2,
+                                      lane_override=lanes[i % len(lanes)] if lanes else None,
+                                      category=cat, has_images=bool(img))
         except Exception as e:
             out = f"ERROR: {e}"
-        return label, out
+        return label, out, used
 
     with ThreadPoolExecutor(max_workers=CFG["workers_per_lane"] * max(1, len(lanes))) as ex:
         results = list(ex.map(do, range(len(items))))
-    text = "\n\n".join(f"## {label}\n{out}" for label, out in results)
-    meta = {"model": spec["model"], "items": len(items), "lanes": "+".join(lanes) if lanes else spec["lane"],
+    text = "\n\n".join(f"## {label}\n{out}" for label, out, _ in results)
+    used = [u for _, _, u in results if u.get("model")]
+    meta = {"model": "+".join(sorted({u["model"] for u in used})) or spec["model"], "items": len(items),
+            "lanes": "+".join(lanes) if lanes else "+".join(sorted({u["lane"] for u in used})) or spec["lane"],
             "secs": round(time.time() - t0, 1)}
     return deliver(text, meta, a.get("output_file"))
 
@@ -760,6 +890,13 @@ def tool_status(a):
                 pass
         lines.append(f"{name} :{lane['port']} [{lane['label']}] {'UP' if up else 'down'} -> {', '.join(models) or 'idle'}")
     lines.append(f"router mode: {MODES.mode}, active calls: {MODES.active}")
+    if CFG.get("comfyui"):
+        lines.append("ComfyUI: " + ("RUNNING, models on GPU " + str(CFG["comfyui"].get("gpu", 0)) + " step aside"
+                                    if comfy_active() else "not running"))
+    if CFG.get("models"):
+        lines.append("quality-first models (best first): " + ", ".join(
+            f"{n} {m['scores'].get('overall', 0):.2f}{'' if m.get('measured') else ' (est.)'}@{m['lane']}"
+            for n, m in CFG["models"].items()))
     try:
         smi = subprocess.run(["nvidia-smi", "--query-gpu=index,name,memory.used,memory.total,utilization.gpu",
                               "--format=csv,noheader"], capture_output=True, text=True, timeout=10,
@@ -774,6 +911,10 @@ def tool_status(a):
 def tier_blurb():
     try:
         c = get_cfg()
+        if c.get("models"):
+            best = next(iter(c["models"]))
+            return (f"quality-first: each call goes to the best-scoring installed model for that kind of work "
+                    f"(usually {best} on {c['lanes'][c['models'][best]['lane']]['label']})")
         return "; ".join(f"{t}={s['model']} on {c['lanes'][s['lane']]['label']}" for t, s in c["tiers"].items())
     except Exception:
         return "fast / standard / heavy tiers picked from your installed Ollama models"
@@ -915,6 +1056,7 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8")
     log(f"router {VERSION} started")
     threading.Thread(target=prewarm, daemon=True).start()
+    threading.Thread(target=comfy_watch, daemon=True).start()
     for line in sys.stdin:
         line = line.strip()
         if not line:
