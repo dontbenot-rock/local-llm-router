@@ -22,8 +22,16 @@ local work costs nothing.
   and calls use the best model on another card. When ComfyUI closes, the big model comes back.
 - **Big inputs just work.** Files larger than a model's context are chunked and map-reduced automatically.
   Pass paths, not contents.
-- **Warm when you need it.** The best model loads when a Claude session starts. They unload after 60
+- **Warm when you need it.** The best model loads when a Claude session starts. On Windows that happens
+  only while Claude, a terminal or an editor has focus and you've used the mouse or keyboard in the last
+  10 minutes, so background `claude -p` runs and games in front don't trigger it. Models unload after 60
   minutes idle. On Windows a small progress window shows cold loads, so nothing looks frozen.
+- **Game mode.** `/local-llm:unload` (or the **Unload local models** shortcut) frees your GPUs: every
+  running Ollama, including other apps' own instances, plus LM Studio's models and ComfyUI's models and
+  cache. Then nothing loads for 4 hours, not even for a Claude task; Claude does that work itself.
+  `/local-llm:resume` (or **Resume local models**) ends it early.
+- **Scheduled tasks stay off your main GPU.** With 2+ GPUs, sessions started by a Claude desktop scheduled
+  task only use the cards away from ComfyUI's (GPU 0, usually the one games run on), even in game mode.
 - **Local-first reads.** A hook catches Claude reading a big text file whole (over 800 lines or 60 KB).
   The first time, Claude gets a line-numbered outline plus a short summary from the local model, if one
   is already loaded, and reads only the ranges it needs. Reading the same file again goes through.
@@ -34,8 +42,10 @@ local work costs nothing.
   for itself.
 - **Commands:**
   - `/local-llm:setup`: detect hardware and models, then write the config
-  - `/local-llm:status`: show what is loaded and where
-  - `/local-llm:unload`: free your GPUs and pause pre-loading for 4 hours
+  - `/local-llm:status`: show what is loaded and where, including any part of a model running from
+    system RAM
+  - `/local-llm:unload`: free your GPUs and pause local models for 4 hours
+  - `/local-llm:resume`: end that pause
 
 ## Requirements
 
@@ -72,7 +82,14 @@ downloads models for you. If you skip setup, the first tool call runs it automat
 `/local-llm:setup --speed` switches to the older speed-first layout: a small model per GPU for quick
 jobs, with the big model only for review, analysis and planning.
 
-On Windows, `/local-llm:setup --shortcut` also adds an **Unload local models** shortcut to your Desktop.
+On Windows, `/local-llm:setup --shortcut` also adds **Unload local models** and **Resume local models**
+shortcuts to your Desktop.
+
+**Keep the big model fully in VRAM.** If your Ollama runs with `OLLAMA_NUM_PARALLEL` above 1, each slot
+reserves the full context, and a big model can end up partly in system RAM, which is many times slower.
+Setup warns about this. Set it to 1 and restart Ollama. On two cards with 28 GB in total, `qwen3.8:27b`
+needed 29 GB with 4 slots (8.7 GB went to system RAM, and a short reply took 38 s). With 1 slot it needed
+19 GB, all in VRAM, and the same reply took under a second.
 
 ## Configuration
 
@@ -126,7 +143,7 @@ router only ever unloads models from its own list, never your other models.
 ## Safety
 
 - Everything talks only to `127.0.0.1`.
-- `/local-llm:unload` only asks Ollama to unload models. It never kills processes.
+- `/local-llm:unload` only asks each app to unload models. It never kills processes.
 - The hook never blocks anything for good: any error, timeout or cold model lets the read through.
 - Treat local output as a draft. The skill tells Claude to verify facts and never paste local code
   unreviewed.

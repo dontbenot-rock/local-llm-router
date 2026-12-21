@@ -33,7 +33,7 @@ PAUSE_PATH = os.path.join(HOME, "prewarm_paused_until")
 SCRIPTS_DIR = os.path.join(SERVER_DIR, "..", "scripts")
 CHARS_PER_TOKEN = 3.5
 TIER_ORDER = ["fast", "standard", "heavy"]
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 _log_lock = threading.Lock()
 CFG = None
 _cfg_lock = threading.Lock()
@@ -339,11 +339,107 @@ def _lock_owner_alive(lock_path):
         return False
 
 
+FOCUS_APPS = {"claude.exe", "windowsterminal.exe", "code.exe", "cursor.exe", "powershell.exe", "pwsh.exe",
+              "cmd.exe", "wezterm-gui.exe", "alacritty.exe"}
+IDLE_LIMIT_S = 600
+_sched = {}
+
+
+def scheduled_task():
+    """The scheduled task this router's Claude session runs for, or None. The Claude desktop app records it as
+    "scheduledTaskId" in the session's file; the session id reaches us as CLAUDE_CODE_HOST_SESSION_ID."""
+    if "v" in _sched:
+        return _sched["v"]
+    sid = os.environ.get("CLAUDE_CODE_HOST_SESSION_ID", "")
+    if not sid.startswith("local_"):
+        _sched["v"] = None
+        return None
+    import glob
+    roots = [os.path.join(os.environ.get("APPDATA", ""), "Claude"),
+             os.path.expanduser("~/Library/Application Support/Claude"),
+             os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "Claude")]
+    for root in roots:
+        for f in glob.glob(os.path.join(root, "claude-code-sessions", "*", "*", sid + ".json")):
+            try:
+                with open(f, encoding="utf-8") as fh:
+                    v = json.load(fh).get("scheduledTaskId") or None
+            except Exception:
+                continue
+            _sched["v"] = v  # the file exists: the answer is final
+            if v:
+                log(f"scheduled task session ({v}): local models limited to {CFG.get('background_lanes')}")
+            return v
+    return None  # not written yet: look again on the next call
+
+
+def background_lanes():
+    """Lanes a scheduled task may use (GPUs away from games and ComfyUI), or None for normal sessions."""
+    return (CFG.get("background_lanes") or None) if scheduled_task() else None
+
+
+def paused_until():
+    """End time of the /local-llm:unload pause (game mode), or 0. Clears an expired pause."""
+    try:
+        with open(PAUSE_PATH) as f:
+            until = float(f.read().strip())
+    except (OSError, ValueError):
+        return 0
+    if time.time() < until:
+        return until
+    try:
+        os.remove(PAUSE_PATH)
+    except OSError:
+        pass
+    return 0
+
+
+def check_pause(lane):
+    """Game mode: refuse to load anything new, except a scheduled task on its own GPU."""
+    until = paused_until()
+    if until and lane not in (background_lanes() or []):
+        raise RuntimeError("Local models are paused (game mode, from /local-llm:unload) until "
+                           + time.strftime("%H:%M", time.localtime(until)) + ", so nothing new is loaded. Do "
+                           "this work yourself; the user can run /local-llm:resume to end the pause.")
+
+
+def user_at_claude():
+    """(ok, why): on Windows, a Claude / terminal / editor window has focus and there was input in the last
+    10 minutes. Elsewhere always ok."""
+    if not IS_WIN:
+        return True, "not Windows"
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u, k = ctypes.windll.user32, ctypes.windll.kernel32
+
+        class LII(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+        lii = LII(ctypes.sizeof(LII), 0)
+        k.GetTickCount.restype = wintypes.DWORD
+        if u.GetLastInputInfo(ctypes.byref(lii)):
+            idle = ((k.GetTickCount() - lii.dwTime) & 0xFFFFFFFF) / 1000
+            if idle > IDLE_LIMIT_S:
+                return False, f"no input for {idle / 60:.0f} min"
+        pid = wintypes.DWORD()
+        u.GetWindowThreadProcessId(u.GetForegroundWindow(), ctypes.byref(pid))
+        name = ""
+        h = k.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if h:
+            buf, n = ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
+            if k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)):
+                name = os.path.basename(buf.value).lower()
+            k.CloseHandle(h)
+        return name in FOCUS_APPS, f"{name or 'unknown app'} has focus"
+    except Exception as e:
+        return True, f"focus check failed: {e}"
+
+
 def ensure_model_loaded(model, lane, num_ctx, reason="request"):
     """Make sure `model` is resident on `lane`; if not, load it with visible progress."""
     port = CFG["lanes"][lane]["port"]
     if lane_up(port) and model_loaded(port, model):
         return 0.0
+    check_pause(lane)
     key = (model, lane)
     with _loading_lock:
         ev = _loading.get(key)
@@ -448,15 +544,17 @@ def prewarm():
     """When a Claude session starts, load the everyday tiers so the first call is fast."""
     try:
         get_cfg()
-        if os.path.exists(PAUSE_PATH):
-            try:
-                until = float(open(PAUSE_PATH).read().strip())
-            except Exception:
-                until = 0
-            if time.time() < until:
-                log("prewarm skipped: paused until " + time.strftime("%H:%M", time.localtime(until)))
-                return
-            os.remove(PAUSE_PATH)
+        if scheduled_task():
+            log("prewarm skipped: scheduled task session")
+            return
+        until = paused_until()
+        if until:
+            log("prewarm skipped: paused until " + time.strftime("%H:%M", time.localtime(until)))
+            return
+        ok, why = user_at_claude()
+        if not ok:  # e.g. a background `claude -p`, or a game in front: don't grab VRAM unasked
+            log(f"prewarm skipped: {why}")
+            return
         if comfy_active():
             log("prewarm skipped: ComfyUI is running")
             return
@@ -465,6 +563,15 @@ def prewarm():
             if model_loaded(CFG["lanes"]["main"]["port"], heavy):
                 log(f"prewarm skipped: heavy model {heavy} is in use")
                 return
+        # A model on a background GPU (e.g. a scheduled task's) leaves no room to put an all-GPU model fully in
+        # VRAM, and evicting it could cut off a running job. Skip; the first real call switches modes.
+        if any(CFG["tiers"][t]["lane"] == "main" for t in CFG.get("prewarm_tiers", [])) and pinned_lanes():
+            for ln in CFG.get("background_lanes", []):
+                port = CFG["lanes"][ln]["port"]
+                busy = [m["name"] for m in http(port, "/api/ps").get("models", [])] if lane_up(port) else []
+                if busy:
+                    log(f"prewarm skipped: {', '.join(busy)} is loaded on {ln}")
+                    return
         jobs = [threading.Thread(target=ensure_model_loaded, daemon=True,
                                  args=(CFG["tiers"][t]["model"], CFG["tiers"][t]["lane"],
                                        CFG["tiers"][t]["max_ctx"], "prewarm"))
@@ -522,6 +629,8 @@ def chat(model, lane, messages, num_ctx, max_tokens, think, temperature):
             "options": {"num_ctx": num_ctx, "num_predict": max_tokens, "temperature": temperature}}
     if think is not None:
         body["think"] = bool(think)
+    if not model_loaded(port, model):
+        check_pause(lane)  # before the mode switch below, which would evict other lanes' models
     MODES.acquire(mode_for_lane(lane))
     t0 = time.time()
     cold = 0.0
@@ -574,9 +683,12 @@ def select_model(category, need, has_images):
     models = CFG.get("models")
     if not models:
         return None
+    only = background_lanes()
     cands = []
     for name, m in models.items():
         if m.get("disabled") or m["lane"] not in CFG["lanes"] or lane_blocked(m["lane"]):
+            continue
+        if only and m["lane"] not in only:
             continue
         if need > m["ctx"] or (has_images and not m.get("vision")):
             continue
@@ -613,6 +725,10 @@ def call_tier(tier, messages, est_in, max_tokens, think, temperature, lane_overr
             except Exception as e:
                 last = e
                 log(f"model {name} failed: {e}")
+        elif background_lanes():
+            raise RuntimeError("This is a scheduled task, which may only use " + ", ".join(
+                CFG["lanes"][ln]["label"] for ln in background_lanes()) + f", and no model there can take this "
+                f"input (~{need} tokens{', with images' if has_images else ''}). Split it, or do the work yourself.")
         elif comfy_active():
             raise RuntimeError("ComfyUI is running and no model off its GPU can take this input "
                                f"(~{need} tokens{', with images' if has_images else ''}). Retry after it closes.")
@@ -623,7 +739,8 @@ def call_tier(tier, messages, est_in, max_tokens, think, temperature, lane_overr
         if need > spec["max_ctx"]:
             continue
         lane = lane_override if (lane_override and t == tier) else spec["lane"]
-        if (spec["model"], lane) in tried or (not lane_override and lane_blocked(lane)):
+        if (spec["model"], lane) in tried or (not lane_override and lane_blocked(lane)) \
+                or (background_lanes() and lane not in background_lanes()):
             continue
         tried.add((spec["model"], lane))
         try:
@@ -884,12 +1001,20 @@ def tool_status(a):
         models = []
         if up:
             try:
-                models = [f"{m['name']} ({m.get('size_vram', 0) // 2**20} MiB VRAM)"
+                models = [f"{m['name']} ({m.get('size_vram', 0) // 2**20} MiB VRAM"
+                          + ("" if m.get("size_vram", 0) >= m.get("size", 0) else
+                             f", {(m['size'] - m['size_vram']) // 2**20} MiB in system RAM: slow") + ")"
                           for m in http(lane["port"], "/api/ps").get("models", [])]
             except Exception:
                 pass
         lines.append(f"{name} :{lane['port']} [{lane['label']}] {'UP' if up else 'down'} -> {', '.join(models) or 'idle'}")
     lines.append(f"router mode: {MODES.mode}, active calls: {MODES.active}")
+    until = paused_until()
+    if until:
+        lines.append("PAUSED (game mode) until " + time.strftime("%H:%M", time.localtime(until))
+                     + ": nothing new loads; /local-llm:resume ends it")
+    if scheduled_task():
+        lines.append(f"scheduled task session: limited to {', '.join(background_lanes() or [])}")
     if CFG.get("comfyui"):
         lines.append("ComfyUI: " + ("RUNNING, models on GPU " + str(CFG["comfyui"].get("gpu", 0)) + " step aside"
                                     if comfy_active() else "not running"))

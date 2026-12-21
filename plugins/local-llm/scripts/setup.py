@@ -88,6 +88,25 @@ def start_ollama(exe):
     return False
 
 
+def user_env(name):
+    """A variable from this process, or (Windows) the user/system environment the tray Ollama reads."""
+    if os.environ.get(name):
+        return os.environ[name]
+    if IS_WIN:
+        try:
+            import winreg
+            for root, key in ((winreg.HKEY_CURRENT_USER, r"Environment"),
+                              (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")):
+                try:
+                    with winreg.OpenKey(root, key) as k:
+                        return str(winreg.QueryValueEx(k, name)[0])
+                except OSError:
+                    pass
+        except ImportError:
+            pass
+    return None
+
+
 def models_dir():
     """Where the user's Ollama keeps models, so the per-GPU instances see the same library."""
     if os.environ.get("OLLAMA_MODELS"):
@@ -335,6 +354,12 @@ def plan(gpus, models, mdir, exe, ollama_version, prefer="quality"):
                              "then run setup again.")
             if not b["measured"]:
                 notes.append(f"{best} has no measured score; its quality is estimated from its size.")
+            par = user_env("OLLAMA_NUM_PARALLEL")
+            if b["lane"] == "main" and par and par.isdigit() and int(par) > 1 and len(gpus) >= 1:
+                notes.append(f"Your Ollama runs OLLAMA_NUM_PARALLEL={par}: each slot reserves the full "
+                             f"{b['ctx'] // 1024}K context, so {best} may not fit in VRAM and part of it runs from "
+                             "system RAM (much slower). Set it to 1, then restart Ollama. /local-llm:status shows "
+                             "how much of a loaded model is in VRAM.")
         else:
             notes.append("No installed model fits in VRAM for quality-first mode; using the speed layout.")
 
@@ -358,6 +383,8 @@ def plan(gpus, models, mdir, exe, ollama_version, prefer="quality"):
         "workers_per_lane": 4,
         "request_timeout_s": 900,
     }
+    if len(gpus) >= 2:  # scheduled tasks stay on the cards away from ComfyUI's (and most games')
+        cfg["background_lanes"] = [f"gpu{g['index']}" for g in gpus if g["index"] != COMFY_GPU]
     cfg.update(extra)
     return cfg, notes
 
@@ -378,6 +405,8 @@ def summary(cfg):
         if cfg.get("comfyui"):
             lines.append(f"While ComfyUI runs ({cfg['comfyui']['url']}), models using GPU {cfg['comfyui']['gpu']} "
                          "step aside and calls use the best model on another GPU.")
+    if cfg.get("background_lanes"):
+        lines.append("Scheduled tasks use only: " + ", ".join(cfg["lanes"][l]["label"] for l in cfg["background_lanes"]))
     lines.append("Batch work spread over every GPU for: " + (", ".join(cfg["spread_tiers"]) or "none"))
     lines.append("Pre-loaded when a Claude session starts: " + (", ".join(cfg["prewarm_tiers"]) or "nothing")
                  + f" (unloaded after {cfg['keep_alive']} idle)")
@@ -390,13 +419,19 @@ def make_shortcut():
     pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
     script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "unload.py")
     desktop = os.path.join(os.path.expanduser("~"), "Desktop")
-    ps = (f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{desktop}\\Unload local models.lnk');"
-          f"$s.TargetPath='{pyw}';$s.Arguments='\"{script}\"';"
-          f"$s.IconLocation='%SystemRoot%\\System32\\shell32.dll,131';"
-          f"$s.Description='Unload the local Ollama models from your GPUs';$s.Save()")
-    r = subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps], capture_output=True, text=True,
-                       **hidden_flags())
-    return "Desktop shortcut created: Unload local models" if r.returncode == 0 else f"Shortcut failed: {r.stderr[:200]}"
+    made = []
+    for name, extra, icon, desc in (
+            ("Unload local models", "", 131, "Unload every local model (Ollama, LM Studio, ComfyUI) and pause local models"),
+            ("Resume local models", " --resume", 137, "End the local-model pause so Claude can load local models again")):
+        lnk = os.path.join(desktop, name + ".lnk")
+        ps = (f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{lnk}');"
+              f"$s.TargetPath='{pyw}';$s.Arguments='\"{script}\"{extra}';"
+              f"$s.IconLocation='%SystemRoot%\\System32\\shell32.dll,{icon}';"
+              f"$s.Description='{desc}';$s.Save()")
+        r = subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps], capture_output=True, text=True,
+                           **hidden_flags())
+        made.append(name if r.returncode == 0 else f"{name} failed: {r.stderr[:200]}")
+    return "Desktop shortcuts: " + "; ".join(made)
 
 
 def main():

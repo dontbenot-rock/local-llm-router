@@ -63,5 +63,5 @@ spreads the work over every GPU. For long outputs that only need to land on disk
 - The first call after idle may cold-load a model. That takes 10–150 s, and progress is reported. Later
   calls take seconds.
 - Spot-check facts. Never paste locally generated code into the project unreviewed.
-- If a local-llm call errors, do the work yourself and mention it. `local_status` shows what's loaded.
+- If a local-llm call errors, do the work yourself and mention it. A "paused (game mode)" error means the user freed their GPUs on purpose: don't retry, and don't suggest resuming unless they ask. `local_status` shows what's loaded.
   If the server says it is not set up, suggest `/local-llm:setup`.
